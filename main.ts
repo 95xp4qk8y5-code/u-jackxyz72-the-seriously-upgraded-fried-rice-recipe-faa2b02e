@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -11,6 +12,21 @@ interface RecipeSpec {
   readonly steps: readonly string[];
   readonly variations: string;
   readonly tips: string;
+}
+
+interface CheckResult {
+  readonly name: string;
+  readonly passed: boolean;
+}
+
+interface ValidationReport {
+  readonly codePoints: number;
+  readonly utf16Length: number;
+  readonly utf8Bytes: number;
+  readonly lineCount: number;
+  readonly asciiOnly: boolean;
+  readonly sha256: string;
+  readonly checks: readonly CheckResult[];
 }
 
 const RECIPE_SPEC: RecipeSpec = {
@@ -45,13 +61,22 @@ function renderRecipe(spec: RecipeSpec): string {
   ].join("\n");
 }
 
-function validateRecipe(text: string): void {
+function inspectAndValidate(spec: RecipeSpec, text: string): ValidationReport {
   const codePoints = Array.from(text).length;
+  const utf16Length = text.length;
   const utf8Bytes = Buffer.byteLength(text, "utf8");
+  const lineCount = text.split("\n").length;
+  const asciiOnly = /^[\x0a\x20-\x7e]+$/.test(text);
+  const sha256 = createHash("sha256").update(text, "utf8").digest("hex");
 
   if (codePoints < MIN_CHARS || codePoints > MAX_CHARS) {
     throw new Error(
       `Entry length ${codePoints} code points outside [${MIN_CHARS}, ${MAX_CHARS}]`,
+    );
+  }
+  if (utf16Length < MIN_CHARS || utf16Length > MAX_CHARS) {
+    throw new Error(
+      `Entry length ${utf16Length} UTF-16 units outside [${MIN_CHARS}, ${MAX_CHARS}]`,
     );
   }
   if (utf8Bytes < MIN_CHARS || utf8Bytes > MAX_BYTES) {
@@ -59,42 +84,74 @@ function validateRecipe(text: string): void {
       `Entry size ${utf8Bytes} UTF-8 bytes outside [${MIN_CHARS}, ${MAX_BYTES}]`,
     );
   }
+  if (!asciiOnly) {
+    throw new Error("Entry must contain printable ASCII and LF newlines only");
+  }
   if (text.trim().length === 0) {
     throw new Error("Entry must not be only whitespace");
   }
   if (text !== text.trim()) {
     throw new Error("Entry must not have leading or trailing whitespace");
   }
-  if (text.includes("\r")) {
-    throw new Error("Entry must use LF line endings only");
-  }
 
-  const requiredChecks: ReadonlyArray<readonly [string, RegExp]> = [
-    ["cooked rice base", /\bcooked\b.*\brice\b/i],
-    ["egg measurement", /\b2 split eggs\b/i],
-    ["protein measurement", /\b150g\b.*\bshrimp\b/i],
-    ["vegetables measurements", /\bcorn\b.*\bsnap peas\b/i],
-    ["aromatics measurements", /\bshallots\b.*\bgarlic\b.*\bginger\b.*\bscallions\b/i],
-    ["sauce measurements", /\bbutter\b.*\bwhite miso\b.*\bsoy\b.*\bblack vinegar\b/i],
-    ["heat levels", /\bMed\b.*\bHigh\b.*\bsmoking-high\b.*\boff heat\b/is],
-    ["cooking times", /\b3m\b.*\b90s\b.*\b1m\b.*\b30s\b.*\b15s\b.*\b2m\b.*\b20s\b/is],
-    ["two variations", /Variations:\s*1\).*2\)/i],
-    [
-      "three tips for separate, smoky, never soggy",
-      /Tips:\s*1\)\s*Separate:.*2\)\s*Smoky:.*3\)\s*Never soggy:/i,
-    ],
+  const stepOrderOk = spec.steps.every((step, idx) =>
+    step.startsWith(`${idx + 1}. `),
+  );
+  const cookingStepsHaveHeatAndTime = spec.steps
+    .slice(1)
+    .every(
+      (step) =>
+        /\b(Med|High|smoking-high|off heat)\b/i.test(step) &&
+        /\b\d+[ms]\b/i.test(step),
+    );
+  const variationItems = spec.variations.match(/\b[1-9]\)/g) ?? [];
+  const tipItems = spec.tips.match(/\b[1-9]\)/g) ?? [];
+
+  const checks: CheckResult[] = [
+    { name: "cooked_rice_base", passed: /\b1 bowl \(2c\) cold cooked jasmine rice\b/i.test(text) },
+    { name: "egg_measurement", passed: /\b2 split eggs\b/i.test(text) },
+    { name: "protein_measurement", passed: /\b150g peeled shrimp\b/i.test(text) },
+    { name: "vegetables_measurements", passed: /\b1\/2c corn\b.*\b1\/2c diced snap peas\b/i.test(text) },
+    { name: "aromatics_measurements", passed: /\b2 sliced shallots\b.*\b3 garlic cloves\b.*\b1 tsp ginger\b.*\b3 scallions\b/i.test(text) },
+    { name: "sauce_and_glaze_measurements", passed: /\b1 tbsp each butter, white miso\b.*\b1 tbsp each soy, Shaoxing wine\b.*\b1 tsp black vinegar\b.*\b1\/4 tsp white pepper\b/i.test(text) },
+    { name: "sequential_steps", passed: stepOrderOk && spec.steps.length === 6 },
+    { name: "heat_and_time_per_cooking_step", passed: cookingStepsHaveHeatAndTime },
+    { name: "explicit_heat_progression", passed: /\bMed\b.*\bHigh\b.*\bsmoking-high\b.*\boff heat\b/is.test(text) },
+    { name: "exact_two_variations", passed: variationItems.length === 2 && /Variations:\s*1\).*2\)/i.test(spec.variations) },
+    {
+      name: "exact_three_separate_smoky_never_soggy_tips",
+      passed:
+        tipItems.length === 3 &&
+        /Tips:\s*1\)\s*Separate:.*2\)\s*Smoky:.*3\)\s*Never soggy:/i.test(spec.tips),
+    },
   ];
 
-  for (const [label, pattern] of requiredChecks) {
-    if (!pattern.test(text)) {
-      throw new Error(`Recipe validation failed for: ${label}`);
-    }
+  const failed = checks.filter((c) => !c.passed);
+  if (failed.length > 0) {
+    throw new Error(
+      `Recipe validation failed: ${failed.map((c) => c.name).join(", ")}`,
+    );
   }
+
+  return {
+    codePoints,
+    utf16Length,
+    utf8Bytes,
+    lineCount,
+    asciiOnly,
+    sha256,
+    checks,
+  };
 }
 
 function main(): void {
   const entryText = renderRecipe(RECIPE_SPEC);
-  validateRecipe(entryText);
+  const report = inspectAndValidate(RECIPE_SPEC, entryText);
+
+  if (process.argv.includes("--inspect")) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
 
   const envOutDir = process.env.MAKEFUN_OUTPUT_DIR?.trim();
   const outputDir = envOutDir && envOutDir.length > 0 ? envOutDir : "/output";
